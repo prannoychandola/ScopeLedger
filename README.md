@@ -4,7 +4,9 @@
 
 ScopeLedger reconciles approved work, effective-dated commercial rates and recorded invoices. It identifies billing discrepancies, attaches source evidence, ranks eligible findings using a local anomaly model and supports independent investigation, approval and resolution.
 
-This repository is a **working v2 product foundation with local verification** with a synthetic demonstration dataset, not an audited production system or evidence of a real paying customer.
+ScopeLedger v2 is a working, tested product foundation using a synthetic demonstration dataset. It is not an audited production system or evidence of a paying customer.
+
+**Verification:** 52 regression tests passed (one PostgreSQL-only test skipped in the SQLite run), 20 PostgreSQL integration tests passed, and the production frontend, Chromium workflow and Docker Compose persistence checks succeeded. [GitHub Actions verification](https://github.com/prannoychandola/ScopeLedger/actions/runs/50149660619) · [Detailed verification](docs/V2-VERIFICATION.md).
 
 ## Quick start (recommended: Docker Desktop)
 
@@ -18,7 +20,7 @@ docker compose up --build
 
 4. Open **http://localhost:8000**. Open **http://localhost:8000/docs** for interactive API documentation.
 
-Compose configures a PostgreSQL 16 database and the Python API with a built React frontend. It binds to localhost, not a public interface. PostgreSQL API and concurrent-write tests have run against a local PostgreSQL server. The v2 Compose workflow is configured in CI; no successful container build is claimed until that check completes.
+Compose configures a PostgreSQL 16 database and the Python API with a built React frontend. It binds to localhost, not a public interface. PostgreSQL API and concurrent-write tests have run against a local PostgreSQL server. GitHub Actions successfully built and started the Docker Compose deployment, exercised an authenticated review transition, restarted the services and verified that the updated review and audit history persisted in PostgreSQL.
 
 ### Alternative local installation — Windows PowerShell
 
@@ -123,7 +125,7 @@ The v1 synthetic evaluation of the unchanged ML model produced precision **0.741
 
 ### Optional external contract extraction
 
-The default local parser requires no API key or network connection. To enable the external provider, set `ALLOW_EXTERNAL_CONTRACT_AI=true`, `OPENAI_API_KEY` and a Responses API model supporting strict structured output in environment variables (or a local, untracked `.env` for Compose). The UI also requires explicit consent on each external request. The submitted contract text is sent to the provider; use approved data and review provider policies first. The app does not persist raw contract text; the extraction audit event records provenance, not the text. The provider integration is mock-tested; a real credentialed call has not been performed.
+The default local parser requires no API key or network connection. To enable the external provider, set `ALLOW_EXTERNAL_CONTRACT_AI=true`, `OPENAI_API_KEY` and `OPENAI_MODEL` (a Responses API model supporting strict structured output) in environment variables (or a local, untracked `.env` for Compose). The UI also requires explicit consent on each external request. The submitted contract text is sent to the provider; use approved data and review provider policies first. The app does not persist raw contract text; the extraction audit event records provenance, not the text. The provider integration is mock-tested; a real credentialed call has not been performed.
 
 ## Testing and benchmark
 
@@ -140,7 +142,19 @@ PYTHONPATH=backend python scripts/benchmark.py
 
 On PowerShell use `$env:PYTHONPATH="backend"` then `python scripts/benchmark.py`.
 
-See [v2 verification](docs/V2-VERIFICATION.md) for the latest test results and limitations. The test suite includes migration, deployment-mode isolation, unchanged-case review preservation, stale updates, concurrent PostgreSQL writes and contract-extraction validation. Browser smoke tests require Playwright, a Chromium browser and a fresh demo database.
+### Verified v2 results (18 December 2026)
+
+| Check | Result |
+|---|---|
+| Python regression suite (SQLite) | 52 passed, 1 PostgreSQL-specific skip |
+| PostgreSQL API and concurrent-write suite | 20 passed |
+| TypeScript and Vite production build | Passed |
+| Chromium browser workflow | Passed; no JavaScript errors |
+| GitHub Actions quality, PostgreSQL and Compose jobs | All passed on the merged v2 release ([run #5](https://github.com/prannoychandola/ScopeLedger/actions/runs/50149660619)) |
+| Docker Compose persistence | Passed; reviewed case and audit record survived service restart |
+| Optional external LLM | Mock-tested with validated structured outputs; no live API call |
+
+The test suite includes migration, deployment-mode isolation, unchanged-case review preservation, stale updates, concurrent PostgreSQL writes and contract-extraction validation. Browser smoke tests require Playwright, a Chromium browser and a fresh demo database. See [v2 verification](docs/V2-VERIFICATION.md) for detailed results and limitations.
 
 The historical v1 pure-engine benchmark on 1,000, 10,000 and 50,000 synthetic activities measured ~0.010 s, 0.095 s and 0.457 s median respectively on the build environment. These timings exclude persistence, HTTP, imports, ML, concurrency, and rendering. Do not quote them as production service throughput.
 
