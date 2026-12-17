@@ -24,6 +24,7 @@ def reconcile(contracts, activities, invoices, period):
     for b in bills: grouped[b["activity_id"]].append(b)
     by_contract = defaultdict(list)
     for c in contracts: by_contract[c["id"].split("@")[0]].append(c)
+    effective_contracts = {}
     results = []
     matched_count = 0
     total_expected = total_billed = 0
@@ -37,12 +38,14 @@ def reconcile(contracts, activities, invoices, period):
     for a in relevant:
         candidates = [c for c in by_contract[a["contract_id"]] if c["effective_from"] <= a["date"]
                       and (not c["effective_to"] or c["effective_to"] >= a["date"])]
+        effective_contracts.update({c["id"]:c for c in candidates})
         contract = candidates[0] if len(candidates)==1 else None
         lines = grouped[a["id"]]
         billed = sum(i["amount_cents"] for i in lines)
         total_billed += billed
         if len(candidates) != 1:
             emit("contract_gap", a, None, lines, None, billed, "No unique effective contract version for service date.")
+            results[-1]["evidence"]["contract_candidates"] = candidates
         elif any(i["currency"] != contract["currency"] for i in lines):
             emit("currency_mismatch", a, contract, lines, None, billed, "Invoice currency differs from contract; no conversion assumed.")
         elif a["service"].casefold() != contract["service"].casefold():
@@ -75,5 +78,5 @@ def reconcile(contracts, activities, invoices, period):
         "exception_count":len(results),"expected_cents":total_expected,"billed_cents":total_billed,
         "potential_leakage_cents":positive,"potential_overbilling_cents":over,
         "by_kind":dict(Counter(c["kind"] for c in results))}
-    fp = digest({"contracts":contracts,"activities":relevant,"invoices":bills,"period":period,"rules_version":"1.0"})
+    fp = digest({"contracts":canonical(effective_contracts.values()),"activities":relevant,"invoices":bills,"period":period,"rules_version":"1.1"})
     return fp, summary, results

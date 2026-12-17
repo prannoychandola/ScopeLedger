@@ -10,9 +10,13 @@ from pydantic import BaseModel, Field, ValidationError, field_validator, model_v
 from sqlalchemy import select, insert, update
 from sqlalchemy.exc import IntegrityError
 from prometheus_client import Counter as MetricCounter, Histogram, generate_latest, CONTENT_TYPE_LATEST
-from .db import metadata, make_engine, users, contracts, activities, invoices, runs, cases, audit, rows
+from .db import make_engine, users, contracts, activities, invoices, runs, cases, audit, rows, write_scope
+from .migrate import upgrade_database
+from .deployment import enforce_mode
+from .limits import WindowLimiter
+from .contract_intelligence import ExtractionRequest, extract_contract, provider_available, ExtractionError
 from .security import issue, subject, verify_password, password_hash
-from .seed import now, seed_data, seed_users
+from .seed import now, seed_data, seed_users, DEMO_TENANT
 from .engine import reconcile
 from .intelligence import score_case, model_bundle, investigate
 
@@ -38,14 +42,28 @@ def run_reconciliation(conn,tenant,period,actor):
     fp,summary,findings=reconcile(rows(conn,contracts,tenant),rows(conn,activities,tenant),rows(conn,invoices,tenant),period)
     existing=conn.execute(select(runs).where(runs.c.tenant==tenant,runs.c.period==period,runs.c.fingerprint==fp)).mappings().first()
     if existing:return {**dict(existing),"reused":True}
+    previous=latest(conn,tenant,period)
+    previous_cases={x["activity_id"]:x for x in case_rows(conn,tenant,previous)}
     rid=uid(); timestamp=now()
     result=dict(tenant=tenant,id=rid,period=period,fingerprint=fp,created_at=timestamp,created_by=actor,summary=summary)
     conn.execute(insert(runs).values(**result))
+    carried=0
     for f in findings:
-        conn.execute(insert(cases).values(tenant=tenant,id=uid(),run_id=rid,period=period,**f,
-            risk_score=score_case(f),status="open",revision=1,assignee=None,created_at=timestamp,updated_at=timestamp))
-    record(conn,tenant,actor,"reconciliation.completed",rid,{"period":period,"exceptions":len(findings),"fingerprint":fp})
-    return {**result,"reused":False}
+        predecessor=previous_cases.get(f["activity_id"])
+        unchanged=bool(predecessor and all(predecessor[k]==v for k,v in f.items()))
+        carry=unchanged and predecessor["status"]!="open"
+        case_id=uid()
+        conn.execute(insert(cases).values(tenant=tenant,id=case_id,run_id=rid,period=period,**f,
+            risk_score=score_case(f),status=predecessor["status"] if carry else "open",revision=1,
+            assignee=predecessor["assignee"] if carry else None,created_at=timestamp,updated_at=timestamp))
+        if carry:
+            carried+=1
+            record(conn,tenant,actor,"case.carried_forward",case_id,{
+                "previous_case_id":predecessor["id"],"previous_run_id":predecessor["run_id"],
+                "previous_revision":predecessor["revision"],"status":predecessor["status"],
+                "comment":"Review retained because all financial inputs and evidence for this case are unchanged."})
+    record(conn,tenant,actor,"reconciliation.completed",rid,{"period":period,"exceptions":len(findings),"fingerprint":fp,"carried_reviews":carried})
+    return {**result,"reused":False,"carried_reviews":carried}
 
 class Login(BaseModel):
     email:str=Field(max_length=200)
@@ -55,6 +73,10 @@ class NewUser(BaseModel):
     name:str=Field(min_length=1,max_length=100)
     role:Literal["analyst","reviewer"]
     password:str=Field(min_length=12,max_length=128)
+    @field_validator("email",mode="before")
+    @classmethod
+    def normalize_email(cls,value):
+        return value.casefold() if isinstance(value,str) else value
 class RunRequest(BaseModel):
     period:str=Field(pattern=PERIOD)
 class Transition(BaseModel):
@@ -102,22 +124,29 @@ def create_app(database_url=None,demo=None,secret=None,seed=True):
         secret=secrets.token_urlsafe(48)
     if not is_demo and len(secret)<32:raise RuntimeError("SESSION_SECRET must be at least 32 characters")
     engine=make_engine(database_url)
+    throttle=WindowLimiter()
+    dummy_password=password_hash(secrets.token_urlsafe(32))
     @asynccontextmanager
     async def lifespan(app):
-        metadata.create_all(engine)
-        with engine.begin() as c:
-            if is_demo:
-                seed_users(c)
-                if seed:
-                    seed_data(c)
-                    for period in ["2026-09","2026-10","2026-11"]:run_reconciliation(c,"demo-studio",period,"system@scopeledger.local")
-            else:
-                email=os.getenv("ADMIN_EMAIL"); pw=os.getenv("ADMIN_PASSWORD")
-                if email and pw and len(pw)>=12:seed_users(c,False,email.lower(),pw)
-                elif not c.execute(select(users.c.email)).first():raise RuntimeError("Configure ADMIN_EMAIL and ADMIN_PASSWORD (12+ chars)")
-        yield
-        engine.dispose()
-    app=FastAPI(title="ScopeLedger API",version="1.0.0",lifespan=lifespan)
+        try:
+            upgrade_database(engine)
+            with write_scope(engine,"__bootstrap__") as c:
+                enforce_mode(c,is_demo)
+                if is_demo:
+                    seed_users(c)
+                    if seed:
+                        seed_data(c)
+                        for period in ["2026-09","2026-10","2026-11"]:run_reconciliation(c,DEMO_TENANT,period,"system@scopeledger.local")
+                else:
+                    email=os.getenv("ADMIN_EMAIL"); pw=os.getenv("ADMIN_PASSWORD")
+                    if not c.execute(select(users.c.email)).first():
+                        if not email or not pw or len(pw)<12 or len(email.casefold())>200 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or email.casefold().endswith("@scopeledger.local"):
+                            raise RuntimeError("Configure a valid non-demo ADMIN_EMAIL and ADMIN_PASSWORD (12+ chars)")
+                        seed_users(c,False,email.casefold(),pw)
+            yield
+        finally:
+            engine.dispose()
+    app=FastAPI(title="ScopeLedger API",version="2.0.0",lifespan=lifespan)
     app.state.engine=engine
     @app.middleware("http")
     async def metrics(request:Request,call_next):
@@ -135,7 +164,7 @@ def create_app(database_url=None,demo=None,secret=None,seed=True):
         email=subject(authorization[7:],secret)
         with engine.connect() as c:
             result=c.execute(select(users).where(users.c.email==email)).mappings().first()
-            if not result:raise HTTPException(401,"Unknown user")
+            if not result or (not is_demo and result["tenant"]==DEMO_TENANT):raise HTTPException(401,"Unknown user")
             return {k:v for k,v in dict(result).items() if k!="password_hash"}
     def require(u,roles):
         if u["role"] not in roles:raise HTTPException(403,"Your role cannot perform this action")
@@ -144,14 +173,18 @@ def create_app(database_url=None,demo=None,secret=None,seed=True):
     def health():
         from sqlalchemy import text
         with engine.connect() as c:c.execute(text("SELECT 1"))
-        return {"status":"ok","demo_mode":is_demo,"currency":"USD","version":"1.0.0"}
+        return {"status":"ok","demo_mode":is_demo,"currency":"USD","version":"2.0.0"}
     @app.get("/metrics")
     def metrics_export():return Response(generate_latest(),media_type=CONTENT_TYPE_LATEST)
     @app.post("/api/login")
-    def login(data:Login):
+    def login(data:Login,request:Request):
+        ip=request.client.host if request.client else "unknown"
+        throttle.check(("login_ip",ip),120)
+        throttle.check(("login_user",ip,data.email.casefold()),20)
         with engine.connect() as c:
             row=c.execute(select(users).where(users.c.email==data.email.casefold())).mappings().first()
-        if not row or not verify_password(data.password,row["password_hash"]):raise HTTPException(401,"Invalid credentials")
+        verified=verify_password(data.password,row["password_hash"] if row else dummy_password)
+        if not row or not verified or (not is_demo and row["tenant"]==DEMO_TENANT):raise HTTPException(401,"Invalid credentials")
         return {"token":issue(row["email"],secret),"user":{k:v for k,v in dict(row).items() if k!="password_hash"}}
     @app.get("/api/me")
     def me(u=Depends(user)):return u
@@ -165,7 +198,7 @@ def create_app(database_url=None,demo=None,secret=None,seed=True):
         require(u,{"admin"})
         email=data.email.casefold()
         try:
-            with engine.begin() as c:
+            with write_scope(engine,u["tenant"]) as c:
                 c.execute(insert(users).values(email=email,tenant=u["tenant"],name=data.name,role=data.role,password_hash=password_hash(data.password)))
                 record(c,u["tenant"],u["email"],"user.created",email,{"role":data.role})
         except IntegrityError:raise HTTPException(409,"Account could not be created; use a different email.")
@@ -179,7 +212,7 @@ def create_app(database_url=None,demo=None,secret=None,seed=True):
     def run(data:RunRequest,u=Depends(user)):
         require(u,{"analyst","admin"})
         try:
-            with engine.begin() as c:return run_reconciliation(c,u["tenant"],data.period,u["email"])
+            with write_scope(engine,u["tenant"]) as c:return run_reconciliation(c,u["tenant"],data.period,u["email"])
         except IntegrityError:
             # Concurrent identical run: unique constraint ensures single commit.
             with engine.connect() as c:
@@ -225,8 +258,11 @@ def create_app(database_url=None,demo=None,secret=None,seed=True):
     def transition(id:str,data:Transition,u=Depends(user)):
         t=u["tenant"]
         allowed={"open":{"in_review"},"in_review":{"confirmed","dismissed"},"confirmed":{"resolved"},"dismissed":set(),"resolved":set()}
-        with engine.begin() as c:
+        with write_scope(engine,t) as c:
             f=scoped(c,cases,t,id)
+            current_run=latest(c,t,f["period"])
+            if not current_run or current_run["id"]!=f["run_id"]:
+                raise HTTPException(409,"Case belongs to a superseded snapshot; reload the latest workbench")
             if f["revision"]!=data.revision:raise HTTPException(409,"Case changed; refresh before retry")
             if data.status not in allowed[f["status"]]:raise HTTPException(409,"Invalid status transition")
             if data.status=="in_review":
@@ -242,6 +278,22 @@ def create_app(database_url=None,demo=None,secret=None,seed=True):
             record(c,t,u["email"],"case."+data.status,id,{"from":f["status"],"to":data.status,"comment":data.comment,
                 "resolution_reference":data.resolution_reference})
             return scoped(c,cases,t,id)
+    @app.get("/api/contract-intelligence/config")
+    def extraction_config(u=Depends(user)):
+        return {"local_enabled":True,"external_enabled":provider_available(),"provider":"OpenAI Responses API"}
+    @app.post("/api/contract-intelligence/extract")
+    def extraction(data:ExtractionRequest,u=Depends(user)):
+        require(u,{"admin","analyst"})
+        throttle.check(("extract",u["tenant"],u["email"]),20)
+        if data.provider=="openai":
+            if not provider_available():raise HTTPException(503,"External contract extraction is not configured")
+            if not data.external_consent:raise HTTPException(422,"Confirm permission to send this document to the external provider")
+        try:result=extract_contract(data)
+        except ExtractionError as exc:raise HTTPException(502,str(exc))
+        with write_scope(engine,u["tenant"]) as c:
+            record(c,u["tenant"],u["email"],"contract.draft_extracted",result["document_sha256"],
+                   {"provider":data.provider,"verified_fields":result["verified_fields"],"review_required":True})
+        return result
     @app.get("/api/data/{dataset}")
     def dataset(dataset:Literal["contracts","activities","invoices"],u=Depends(user)):
         with engine.connect() as c:return rows(c,DATASETS[dataset][0],u["tenant"])
@@ -265,7 +317,7 @@ def create_app(database_url=None,demo=None,secret=None,seed=True):
         if not records:raise HTTPException(422,"No records to import")
         added=0; skipped=0
         try:
-            with engine.begin() as c:
+            with write_scope(engine,t) as c:
                 existing={r["id"]:r for r in rows(c,table,t)}
                 for r in records:
                     if r["id"] in existing:
