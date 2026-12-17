@@ -12,7 +12,8 @@
 | Long account identifier | Migration widens audit target; regression covers a 200-character email |
 | Reconciliation review stability | Unrelated contracts do not invalidate the snapshot; unchanged findings retain review state, changed evidence requires a review, and stale snapshot edits are rejected |
 | External LLM adapter | Mocked structured response, provider-disabled and consent checks passed; no live OpenAI request |
-| Container build / restart | GitHub Actions workflow configured with PostgreSQL 16 and a Compose persistence smoke test; Docker was unavailable in this development environment |
+| Container build / restart | Passed in GitHub Actions against PostgreSQL 16. The app built, authenticated, updated a case, restarted app and database services, and verified the case revision, status and audit record persisted. |
+| GitHub Actions (merged v2) | Quality, PostgreSQL and Compose jobs all succeeded ([run #5](https://github.com/prannoychandola/ScopeLedger/actions/runs/50149660619)). |
 
 The external provider is off by default. Contract extraction is a draft-only workflow; it checks literal evidence, validates fields, and does not import or approve contracts. Evidence presence is not proof of legal correctness. The parser supports a single USD hourly rate card with explicit date formats; PDF/OCR and complex amendments are out of scope.
 
