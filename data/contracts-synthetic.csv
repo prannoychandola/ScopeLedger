@@ -1,0 +1,7 @@
+id,client,project,service,description,rate_cents,effective_from,effective_to,currency,version
+SOW-101@1,Vertex Systems,Cloud migration,Cloud engineering,"Cloud migration, infrastructure engineering, deployment automation",14500,2026-09-01,,USD,1
+SOW-102@1,Meridian Health,Data platform,Data engineering,"Data pipeline, ETL, warehouse integration and data modelling",12500,2026-09-01,,USD,1
+SOW-103@1,Northstar Retail,Commerce modernization,Backend development,"Backend APIs, integrations, payment workflows and performance testing",11000,2026-09-01,,USD,1
+SOW-104@1,Arcwell Financial,Managed operations,Support engineering,"Incident triage, support tickets, monitoring and operational support",8500,2026-09-01,,USD,1
+SOW-105@1,Aster Labs,Analytics platform,ML engineering,"Machine learning models, evaluation, feature engineering and monitoring",15500,2026-09-01,,USD,1
+SOW-106@1,Orbit Digital,Web experience,Frontend development,"UI components, React development, accessibility and integration",9500,2026-09-01,,USD,1

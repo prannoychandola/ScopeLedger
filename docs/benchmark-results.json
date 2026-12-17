@@ -1,0 +1,50 @@
+{
+  "python": "3.12.16",
+  "model": {
+    "model": "Isolation Forest",
+    "train_records": 1200,
+    "holdout_records": 400,
+    "positive_holdout": 80,
+    "precision": 0.7407407407407407,
+    "recall": 0.5,
+    "f1": 0.5970149253731343,
+    "roc_auc": 0.9578125000000001,
+    "confusion_matrix": [
+      [
+        306,
+        14
+      ],
+      [
+        40,
+        40
+      ]
+    ],
+    "seed": 42,
+    "dataset": "Generated synthetic billing records; independent seeds for fit and holdout",
+    "limitations": "Injected anomalies are not representative of a validated client dataset. Scores are uncalibrated ranking signals, not probabilities."
+  },
+  "reconciliation": [
+    {
+      "records": 1000,
+      "flagged": 100,
+      "seconds_min": 0.0056,
+      "seconds_median": 0.0095,
+      "potential_leakage_cents": 200000
+    },
+    {
+      "records": 10000,
+      "flagged": 1000,
+      "seconds_min": 0.0764,
+      "seconds_median": 0.0946,
+      "potential_leakage_cents": 2000000
+    },
+    {
+      "records": 50000,
+      "flagged": 5000,
+      "seconds_min": 0.4494,
+      "seconds_median": 0.4568,
+      "potential_leakage_cents": 10000000
+    }
+  ],
+  "limitations": "In-memory algorithm timing, synthetic records, excludes database, ingestion, concurrency, ML scoring, network and frontend. Not a production throughput SLA."
+}
