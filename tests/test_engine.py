@@ -56,3 +56,17 @@ def test_investigation_evidence_not_invented():
     assert [e["reference"] for e in r["evidence"]]==["W1","SOW-1@1"]
     assert r["candidates"][0]["contract_id"]=="SOW-1@1"
     assert "LangGraph" in r["method"]
+
+def test_unrelated_contract_versions_do_not_change_fingerprint():
+    a,b=[activity()],[invoice()]
+    c=contract()
+    unrelated={**c,"id":"OTHER@1"}
+    future={**c,"id":"SOW-1@2","effective_from":"2030-01-01","version":2}
+    assert run(a,b,[c])[0]==run(a,b,[c,unrelated,future])[0]
+
+def test_new_effective_and_overlapping_versions_invalidate_fingerprint():
+    c={**contract(),"effective_to":"2026-10-31"}
+    effective={**contract(),"id":"SOW-1@2","version":2,"effective_from":"2026-11-01"}
+    assert run(c=[c])[0]!=run(c=[c,effective])[0]
+    overlap={**contract(),"id":"SOW-1@3","version":3}
+    assert run(c=[c,effective])[0]!=run(c=[c,effective,overlap])[0]

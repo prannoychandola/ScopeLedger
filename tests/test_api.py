@@ -1,4 +1,7 @@
+import os
 import pytest
+from sqlalchemy.engine import make_url
+from functools import lru_cache
 from fastapi.testclient import TestClient
 from sqlalchemy import insert
 from scopeledger.api import create_app
@@ -7,9 +10,13 @@ from scopeledger.security import password_hash, issue, subject
 
 @pytest.fixture(scope="module")
 def client():
-    app=create_app("sqlite:///:memory:",demo=True,secret="test-secret-only")
+    url=os.getenv("TEST_DATABASE_URL","sqlite:///:memory:")
+    if make_url(url).get_backend_name()=="postgresql" and not make_url(url).database.endswith("_test"):
+        pytest.fail("TEST_DATABASE_URL must point to a dedicated disposable *_test database")
+    app=create_app(url,demo=True,secret="test-secret-only")
     with TestClient(app) as c:yield c
 
+@lru_cache(maxsize=16)
 def auth(c,role="analyst"):
     r=c.post("/api/login",json={"email":role+"@scopeledger.local","password":"ScopeDemo!123"})
     assert r.status_code==200
@@ -85,3 +92,60 @@ def test_admin_can_provision_team_and_analyst_cannot(client):
     assert client.post("/api/users",headers=admin,json=payload).status_code==409
     assert any(x["email"]==payload["email"] for x in client.get("/api/users",headers=admin).json())
     assert client.post("/api/login",json={"email":payload["email"],"password":payload["password"]}).status_code==200
+
+def test_maximum_audit_target_email(client):
+    admin=auth(client,"admin")
+    email="a"*64+"@"+"b"*63+"."+"c"*63+"."+"example"
+    assert len(email)==200
+    r=client.post("/api/users",headers=admin,json={"email":email,"name":"Long email","role":"reviewer","password":"StrongPassword123!"})
+    assert r.status_code==200, r.text
+    assert any(x["action"]=="user.created" and x["target"]==email for x in client.get("/api/audit",headers=admin).json())
+
+def test_unrelated_import_preserves_current_run_and_reviews(client):
+    h=auth(client)
+    before=client.get("/api/dashboard?period=2026-11",headers=h).json()
+    previous={x["id"]:x["status"] for x in before["cases"]}
+    csv="id,client,project,service,description,rate_cents,effective_from,effective_to,currency,version\nSOW-2030@1,Future Client,Future,Engineering,Future work,10000,2030-01-01,,USD,1"
+    assert client.post("/api/import",headers=h,json={"dataset":"contracts","csv_text":csv}).status_code==200
+    r=client.post("/api/reconcile",headers=h,json={"period":"2026-11"}).json()
+    assert r["reused"] and r["id"]==before["run"]["id"]
+    after=client.get("/api/dashboard?period=2026-11",headers=h).json()
+    assert previous=={x["id"]:x["status"] for x in after["cases"]}
+
+def test_changed_snapshot_carries_only_unchanged_reviews(client):
+    h=auth(client)
+    cases=client.get("/api/cases?period=2026-11",headers=h).json()
+    before=next(x for x in cases if x["status"]=="open" and x["kind"]=="unbilled_work")
+    unchanged=next(x for x in cases if x["status"]=="open" and x["id"]!=before["id"])
+    for x in (before,unchanged):
+        assert client.post("/api/cases/"+x["id"]+"/transition",headers=h,json={"status":"in_review","revision":x["revision"],"comment":"Independent source review."}).status_code==200
+    csv=f"id,activity_id,period,amount_cents,currency,invoice_ref\nLATE-TEST,{before['activity_id']},2026-11,1,USD,LATE-INV"
+    assert client.post("/api/import",headers=h,json={"dataset":"invoices","csv_text":csv}).status_code==200
+    result=client.post("/api/reconcile",headers=h,json={"period":"2026-11"}).json()
+    assert not result["reused"] and result["carried_reviews"]>=1
+    after=client.get("/api/cases?period=2026-11",headers=h).json()
+    carried=next(x for x in after if x["activity_id"]==unchanged["activity_id"])
+    changed=next(x for x in after if x["activity_id"]==before["activity_id"])
+    assert carried["status"]=="in_review" and carried["assignee"]=="analyst@scopeledger.local"
+    assert changed["status"]=="open" and changed["kind"]=="underbilling"
+    detail=client.get("/api/cases/"+carried["id"],headers=h).json()
+    assert detail["trail"][0]["details"]["previous_case_id"]==unchanged["id"]
+    assert client.post("/api/cases/"+unchanged["id"]+"/transition",headers=auth(client,"reviewer"),json={"status":"confirmed","revision":unchanged["revision"]+1,"comment":"Stale snapshot should fail."}).status_code==409
+
+def test_contract_draft_never_auto_imports(client):
+    from scopeledger.contract_intelligence import EXAMPLE
+    h=auth(client)
+    before=client.get("/api/data/contracts",headers=h).json()
+    r=client.post("/api/contract-intelligence/extract",headers=h,json={"document":EXAMPLE}).json()
+    assert r["fields"]["hourly_rate_usd"]["value"]==12500 and r["review_required"]
+    assert client.get("/api/data/contracts",headers=h).json()==before
+    assert any(x["action"]=="contract.draft_extracted" for x in client.get("/api/audit",headers=h).json())
+    assert client.post("/api/contract-intelligence/extract",headers=auth(client,"reviewer"),json={"document":EXAMPLE}).status_code==403
+
+def test_external_extraction_requires_explicit_permission(client,monkeypatch):
+    from scopeledger.contract_intelligence import EXAMPLE
+    monkeypatch.setenv("ALLOW_EXTERNAL_CONTRACT_AI","true")
+    monkeypatch.setenv("OPENAI_API_KEY","mock-test")
+    monkeypatch.setenv("OPENAI_MODEL","mock-model")
+    r=client.post("/api/contract-intelligence/extract",headers=auth(client),json={"document":EXAMPLE,"provider":"openai","external_consent":False})
+    assert r.status_code==422

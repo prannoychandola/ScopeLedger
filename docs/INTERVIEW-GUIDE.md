@@ -1,6 +1,6 @@
 # ScopeLedger — explain and defend the implementation
 
-This is a study guide, not a claim of personal independent implementation. Review the source, reproduce the tests, make your own modifications, and accurately describe which work was done with AI coding assistance. Never claim a production client, real financial recovery, actual PostgreSQL deployment or unimplemented features.
+This is a study guide, not a claim of personal independent implementation. Review the source, reproduce the tests, make your own modifications, and accurately describe which work was done with AI coding assistance. Never claim a production client, real financial recovery, a live production database or unimplemented features. This guide documents the original v1 design; see the README and V2-VERIFICATION.md for newer migration, concurrency, review-preservation and contract-extraction behavior.
 
 ## Thirty-second explanation
 

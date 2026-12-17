@@ -15,11 +15,18 @@ services:
   app:
     build: .
     environment:
-      DATABASE_URL: postgresql+psycopg://scopeledger:${POSTGRES_PASSWORD:-local-demo-only}@db:5432/scopeledger
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_NAME: scopeledger
+      DB_USER: scopeledger
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-local-demo-only}
       DEMO_MODE: ${DEMO_MODE:-true}
       SESSION_SECRET: ${SESSION_SECRET:-}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ALLOW_EXTERNAL_CONTRACT_AI: ${ALLOW_EXTERNAL_CONTRACT_AI:-false}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:

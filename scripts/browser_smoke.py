@@ -33,6 +33,18 @@ with sync_playwright() as p:
     page.get_by_role("button",name="Use example").click()
     page.get_by_role("button",name="Validate and import").click()
     page.get_by_text("1 records added; 0 duplicates safely skipped.").wait_for(timeout=15000)
+    page.get_by_role("button",name="Contract intelligence").click()
+    page.get_by_role("heading",name="Contract intelligence").wait_for()
+    page.get_by_role("button",name="Use example").click()
+    page.get_by_role("button",name="Extract draft").click()
+    page.get_by_text("6 of 6 fields mechanically verified",exact=False).wait_for(timeout=15000)
+    page.get_by_placeholder("SOW-999").fill("SOW-CI-SMOKE")
+    page.get_by_placeholder("Reviewed contractual service description").fill("Cloud engineering delivery")
+    page.get_by_text("I independently verified",exact=False).click()
+    with page.expect_download() as download:
+        page.get_by_role("button",name="Download reviewed CSV").click()
+    assert download.value.suggested_filename=="reviewed-contract-draft.csv"
+    if os.getenv("SCREENSHOT_DIR"):page.screenshot(path=os.path.join(os.environ["SCREENSHOT_DIR"],"scopeledger-contract-intelligence.png"),full_page=True)
     page.get_by_role("button",name="Audit trail").click()
     page.get_by_text("data.imported",exact=True).wait_for()
     print("Browser workflow passed. JavaScript errors:",errors)
