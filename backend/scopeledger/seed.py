@@ -18,8 +18,7 @@ def seed_users(conn, demo=True, email=None, password=None):
         if not conn.execute(select(users.c.email).where(users.c.email==email)).first():
             conn.execute(insert(users).values(email=email,tenant=DEMO_TENANT if demo else "workspace",name=name,role=role,password_hash=password_hash(pw)))
 
-def seed_data(conn):
-    tenant=DEMO_TENANT
+def seed_data(conn, tenant=DEMO_TENANT):
     if conn.execute(select(contracts.c.id).where(contracts.c.tenant==tenant)).first(): return
     specs=[
         ("SOW-101","Vertex Systems","Cloud migration","Cloud engineering",14500,"Cloud migration, infrastructure engineering, deployment automation"),

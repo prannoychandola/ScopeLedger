@@ -1,10 +1,10 @@
-import os, secrets, uuid, csv, io, logging, re
+import os, secrets, uuid, csv, io, logging, re, tempfile
 from collections import Counter
 from datetime import date
 from contextlib import asynccontextmanager
 from typing import Literal
 from fastapi import FastAPI, Depends, HTTPException, Header, Query, Request
-from fastapi.responses import StreamingResponse, Response
+from fastapi.responses import StreamingResponse, Response, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from sqlalchemy import select, insert, update
@@ -19,6 +19,7 @@ from .security import issue, subject, verify_password, password_hash
 from .seed import now, seed_data, seed_users, DEMO_TENANT
 from .engine import reconcile
 from .intelligence import score_case, model_bundle, investigate
+from .public_demo import cookie_tenant, sandbox_login, PERIODS
 
 log=logging.getLogger("scopeledger")
 REQUESTS=MetricCounter("scopeledger_http_requests_total","HTTP requests",["method","status"])
@@ -116,8 +117,18 @@ class InvoiceRow(BaseModel):
     currency:Literal["USD"]="USD"; invoice_ref:str=Field(min_length=1,max_length=100)
 DATASETS={"contracts":(contracts,ContractRow),"activities":(activities,ActivityRow),"invoices":(invoices,InvoiceRow)}
 
-def create_app(database_url=None,demo=None,secret=None,seed=True):
+def create_app(database_url=None,demo=None,secret=None,seed=True,public_sandbox=None):
     is_demo=(os.getenv("DEMO_MODE","true").lower()=="true") if demo is None else demo
+    public_sandbox = (os.getenv("PUBLIC_SANDBOX","false").lower()=="true") if public_sandbox is None else public_sandbox
+    public_dir = None
+    if public_sandbox:
+        if not is_demo:
+            raise RuntimeError("Hosted public sandbox requires DEMO_MODE=true")
+        # Never connect a public demo to a configured/private database.
+        if database_url is not None:
+            raise RuntimeError("Public sandbox always uses a fresh disposable SQLite database")
+        public_dir = tempfile.TemporaryDirectory(prefix="scopeledger-public-")
+        database_url = "sqlite:///" + public_dir.name + "/sandbox.db"
     secret=secret or os.getenv("SESSION_SECRET")
     if not secret:
         if not is_demo:raise RuntimeError("SESSION_SECRET required outside demo")
@@ -132,12 +143,12 @@ def create_app(database_url=None,demo=None,secret=None,seed=True):
             upgrade_database(engine)
             with write_scope(engine,"__bootstrap__") as c:
                 enforce_mode(c,is_demo)
-                if is_demo:
+                if is_demo and not public_sandbox:
                     seed_users(c)
                     if seed:
                         seed_data(c)
                         for period in ["2026-09","2026-10","2026-11"]:run_reconciliation(c,DEMO_TENANT,period,"system@scopeledger.local")
-                else:
+                elif not is_demo:
                     email=os.getenv("ADMIN_EMAIL"); pw=os.getenv("ADMIN_PASSWORD")
                     if not c.execute(select(users.c.email)).first():
                         if not email or not pw or len(pw)<12 or len(email.casefold())>200 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or email.casefold().endswith("@scopeledger.local"):
@@ -146,10 +157,21 @@ def create_app(database_url=None,demo=None,secret=None,seed=True):
             yield
         finally:
             engine.dispose()
+            if public_dir: public_dir.cleanup()
     app=FastAPI(title="ScopeLedger API",version="2.0.0",lifespan=lifespan)
     app.state.engine=engine
     @app.middleware("http")
     async def metrics(request:Request,call_next):
+        if public_sandbox and request.url.path.startswith("/api/") and request.method != "GET":
+            try:
+                if request.headers.get("transfer-encoding") or int(request.headers.get("content-length","0")) > 65536:
+                    return JSONResponse({"detail":"Public sandbox request too large"}, status_code=413)
+                ip=request.client.host if request.client else "unknown"
+                throttle.check(("public-write",ip),120)
+            except (ValueError,HTTPException) as exc:
+                return JSONResponse({"detail":"Public sandbox request limit reached"},status_code=429)
+            if request.url.path in ("/api/import","/api/users"):
+                return JSONResponse({"detail":"Imports and account provisioning are disabled in the hosted sandbox"}, status_code=403)
         with LATENCY.labels(request.method).time():
             response=await call_next(request)
         REQUESTS.labels(request.method,str(response.status_code)).inc()
@@ -159,12 +181,13 @@ def create_app(database_url=None,demo=None,secret=None,seed=True):
         if request.url.path.startswith("/api"): response.headers["Cache-Control"]="no-store"
         return response
 
-    def user(authorization:str|None=Header(None)):
+    def user(request:Request,authorization:str|None=Header(None)):
         if not authorization or not authorization.startswith("Bearer "):raise HTTPException(401,"Authentication required")
         email=subject(authorization[7:],secret)
         with engine.connect() as c:
             result=c.execute(select(users).where(users.c.email==email)).mappings().first()
             if not result or (not is_demo and result["tenant"]==DEMO_TENANT):raise HTTPException(401,"Unknown user")
+            if public_sandbox and cookie_tenant(request,secret)!=result["tenant"]:raise HTTPException(401,"Sandbox expired or belongs to another browser")
             return {k:v for k,v in dict(result).items() if k!="password_hash"}
     def require(u,roles):
         if u["role"] not in roles:raise HTTPException(403,"Your role cannot perform this action")
@@ -173,7 +196,7 @@ def create_app(database_url=None,demo=None,secret=None,seed=True):
     def health():
         from sqlalchemy import text
         with engine.connect() as c:c.execute(text("SELECT 1"))
-        return {"status":"ok","demo_mode":is_demo,"currency":"USD","version":"2.0.0"}
+        return {"status":"ok","demo_mode":is_demo,"public_sandbox":public_sandbox,"currency":"USD","version":"2.0.0"}
     @app.get("/metrics")
     def metrics_export():return Response(generate_latest(),media_type=CONTENT_TYPE_LATEST)
     @app.post("/api/login")
@@ -181,6 +204,7 @@ def create_app(database_url=None,demo=None,secret=None,seed=True):
         ip=request.client.host if request.client else "unknown"
         throttle.check(("login_ip",ip),120)
         throttle.check(("login_user",ip,data.email.casefold()),20)
+        if public_sandbox:return sandbox_login(engine,request,data,secret,throttle,run_reconciliation)
         with engine.connect() as c:
             row=c.execute(select(users).where(users.c.email==data.email.casefold())).mappings().first()
         verified=verify_password(data.password,row["password_hash"] if row else dummy_password)
@@ -211,6 +235,7 @@ def create_app(database_url=None,demo=None,secret=None,seed=True):
     @app.post("/api/reconcile")
     def run(data:RunRequest,u=Depends(user)):
         require(u,{"analyst","admin"})
+        if public_sandbox and data.period not in PERIODS:raise HTTPException(422,"Choose a synthetic billing period")
         try:
             with write_scope(engine,u["tenant"]) as c:return run_reconciliation(c,u["tenant"],data.period,u["email"])
         except IntegrityError:
@@ -235,7 +260,7 @@ def create_app(database_url=None,demo=None,secret=None,seed=True):
             confirmed=sum(max(0,f["delta_cents"] or 0) for f in findings if f["status"] in ("confirmed","resolved") and f["kind"] in ("unbilled_work","underbilling"))
             resolved=sum(max(0,f["delta_cents"] or 0) for f in findings if f["status"]=="resolved" and f["kind"] in ("unbilled_work","underbilling"))
             return {"period":period,"run":dict(rr) if rr else None,"summary":summary,"status_counts":counts,
-                "confirmed_cents":confirmed,"resolved_cents":resolved,"history":history,"cases":findings,"demo_mode":is_demo}
+                "confirmed_cents":confirmed,"resolved_cents":resolved,"history":history,"cases":findings,"demo_mode":is_demo,"public_sandbox":public_sandbox}
     @app.get("/api/cases")
     def list_cases(period:str=Query(pattern=PERIOD),status:str|None=None,kind:str|None=None,u=Depends(user)):
         with engine.connect() as c:
@@ -280,13 +305,13 @@ def create_app(database_url=None,demo=None,secret=None,seed=True):
             return scoped(c,cases,t,id)
     @app.get("/api/contract-intelligence/config")
     def extraction_config(u=Depends(user)):
-        return {"local_enabled":True,"external_enabled":provider_available(),"provider":"OpenAI Responses API"}
+        return {"local_enabled":True,"external_enabled":not public_sandbox and provider_available(),"provider":"OpenAI Responses API"}
     @app.post("/api/contract-intelligence/extract")
     def extraction(data:ExtractionRequest,u=Depends(user)):
         require(u,{"admin","analyst"})
         throttle.check(("extract",u["tenant"],u["email"]),20)
         if data.provider=="openai":
-            if not provider_available():raise HTTPException(503,"External contract extraction is not configured")
+            if public_sandbox or not provider_available():raise HTTPException(503,"External contract extraction is not configured")
             if not data.external_consent:raise HTTPException(422,"Confirm permission to send this document to the external provider")
         try:result=extract_contract(data)
         except ExtractionError as exc:raise HTTPException(502,str(exc))
