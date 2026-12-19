@@ -226,3 +226,7 @@ Dockerfile             Single-image app build
 compose.yaml           Local PostgreSQL + application
 .github/workflows/     CI configuration
 ```
+
+## License
+
+Project code is available under the [MIT License](LICENSE). Third-party libraries retain their own licenses. The demonstration data are synthetic and do not represent actual customers or revenue.
